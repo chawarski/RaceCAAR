@@ -1,25 +1,19 @@
-import argparse
 import gymnasium as gym
 import numpy as np
-import torch
-from gymnasium import spaces
-from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import EvalCallback
-from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor
 import pygame
+from gymnasium import spaces
 from gymnasium.envs.box2d.car_racing import WINDOW_H, WINDOW_W
 
 
 class StaticTopDownRenderWrapper(gym.Wrapper):
-    """Locks the CarRacing-v3 camera to a static, zoomed-out full-track view."""
+    """Locks the CarRacing-v3 camera to a static, zoomed-out full-track view with a Tire Life HUD."""
 
     def __init__(self, env: gym.Env, margin: float = 25.0):
         super().__init__(env)
         self.margin = margin
         self._zoom = 1.0
         self._trans = (WINDOW_W / 2.0, WINDOW_H / 2.0)
-
-        # Override the internal Pygame renderer on the unwrapped env
+        self._font = None
         self.env.unwrapped._render = self._static_render
 
     def reset(self, **kwargs):
@@ -46,6 +40,35 @@ class StaticTopDownRenderWrapper(gym.Wrapper):
             WINDOW_H / 2.0 - cy * self._zoom,
         )
 
+    def _render_tire_hud(self, surf: pygame.Surface) -> None:
+        if self._font is None:
+            self._font = pygame.font.SysFont("consolas", 18, bold=True)
+
+        pct = float(getattr(self.env.unwrapped, "tire_life_pct", 100.0))
+
+        if pct > 60.0:
+            bar_color = (46, 204, 113)
+        elif pct > 30.0:
+            bar_color = (241, 196, 15)
+        else:
+            bar_color = (231, 76, 60)
+
+        box_w, box_h = 190, 52
+        x = WINDOW_W - box_w - 14
+        y = 14
+        pygame.draw.rect(surf, (20, 20, 20), (x, y, box_w, box_h), border_radius=6)
+        pygame.draw.rect(surf, (90, 90, 90), (x, y, box_w, box_h), width=1, border_radius=6)
+
+        text_surf = self._font.render(f"TIRE LIFE: {pct:5.1f}%", True, (240, 240, 240))
+        surf.blit(text_surf, (x + 10, y + 6))
+
+        bar_x, bar_y = x + 10, y + 32
+        bar_w, bar_h = box_w - 20, 10
+        pygame.draw.rect(surf, (60, 60, 60), (bar_x, bar_y, bar_w, bar_h), border_radius=3)
+        fill_w = int(bar_w * (pct / 100.0))
+        if fill_w > 0:
+            pygame.draw.rect(surf, bar_color, (bar_x, bar_y, fill_w, bar_h), border_radius=3)
+
     def _static_render(self, mode: str):
         unwrapped = self.env.unwrapped
         if unwrapped.screen is None and mode == "human":
@@ -57,7 +80,6 @@ class StaticTopDownRenderWrapper(gym.Wrapper):
 
         unwrapped.surf = pygame.Surface((WINDOW_W, WINDOW_H))
 
-        # Draw road + car (including skid marks) with static zoom, center, and 0 rotation
         unwrapped._render_road(self._zoom, self._trans, 0.0)
         unwrapped.car.draw(
             unwrapped.surf,
@@ -68,6 +90,7 @@ class StaticTopDownRenderWrapper(gym.Wrapper):
         )
         unwrapped.surf = pygame.transform.flip(unwrapped.surf, False, True)
         unwrapped._render_indicators(WINDOW_W, WINDOW_H)
+        self._render_tire_hud(unwrapped.surf)
 
         if mode == "human":
             pygame.event.pump()
@@ -82,12 +105,9 @@ class StaticTopDownRenderWrapper(gym.Wrapper):
 
 
 class TireWearWrapper(gym.Wrapper):
-    """
-    Captures wheel skid-mark events on every Box2D physics tick and degrades
-    road grip (tile.road_friction) down to `min_grip`.
-    """
+    """Captures wheel skid-mark events on every Box2D tick and degrades road grip down to `min_grip`."""
 
-    def __init__(self, env: gym.Env, wear_per_wheel_skid: float = 0.0005, min_grip: float = 0.4):
+    def __init__(self, env: gym.Env, wear_per_wheel_skid: float = 0.0006, min_grip: float = 0.2):
         super().__init__(env)
         self.wear_per_wheel_skid = wear_per_wheel_skid
         self.min_grip = min_grip
@@ -100,8 +120,11 @@ class TireWearWrapper(gym.Wrapper):
         self.tire_health = 1.0
         self.total_skid_ticks = 0
 
-        # Cache each road tile's initial friction (typically 1.0)
         unwrapped = self.env.unwrapped
+        unwrapped.tire_health = 1.0
+        unwrapped.step_skids = 0
+        self._update_tire_pct()
+
         self._base_frictions = [tile.road_friction for tile in unwrapped.road]
         info["tire_health"] = self.tire_health
         info["total_skid_ticks"] = self.total_skid_ticks
@@ -111,7 +134,6 @@ class TireWearWrapper(gym.Wrapper):
         obs, reward, terminated, truncated, info = self.env.step(action)
         unwrapped = self.env.unwrapped
 
-        # Count how many of the 4 wheels are currently laying down skid marks
         skidding_wheels = sum(
             1 for w in unwrapped.car.wheels if getattr(w, "skid_particle", None) is not None
         )
@@ -120,15 +142,25 @@ class TireWearWrapper(gym.Wrapper):
             self.total_skid_ticks += skidding_wheels
             new_health = max(self.min_grip, self.tire_health - self.wear_per_wheel_skid * skidding_wheels)
 
-            # Only loop over road tiles when grip actually changes
             if new_health < self.tire_health:
                 self.tire_health = new_health
+                self._update_tire_pct()
                 for tile, base_f in zip(unwrapped.road, self._base_frictions):
                     tile.road_friction = base_f * self.tire_health
+
+        unwrapped.tire_health = self.tire_health
+        unwrapped.step_skids = getattr(unwrapped, "step_skids", 0) + skidding_wheels
 
         info["tire_health"] = self.tire_health
         info["total_skid_ticks"] = self.total_skid_ticks
         return obs, reward, terminated, truncated, info
+
+    def _update_tire_pct(self) -> float:
+        span = max(1.0 - self.min_grip, 1e-6)
+        pct = ((self.tire_health - self.min_grip) / span) * 100.0
+        pct = float(np.clip(pct, 0.0, 100.0))
+        self.env.unwrapped.tire_life_pct = pct
+        return pct
 
 
 class MultiLapWrapper(gym.Wrapper):
@@ -168,11 +200,7 @@ class MultiLapWrapper(gym.Wrapper):
 
 
 class CarRacingPrepWrapper(gym.Wrapper):
-    """
-    1. Skips the 50-frame initial camera zoom-in on reset.
-    2. Repeats each action `skip` times for 4x faster stepping.
-    3. Truncates episodes early during training if the car stays off-track / stationary.
-    """
+    """Skips initial zoom frames, repeats actions `skip` times, and optionally truncates off-track stalls."""
 
     def __init__(self, env: gym.Env, skip: int = 4, zoom_frames: int = 50, max_neg_steps: int | None = 25):
         super().__init__(env)
@@ -213,20 +241,22 @@ class CarRacingPrepWrapper(gym.Wrapper):
 
 class VectorCarRacingWrapper(gym.Wrapper):
     """
-    Replaces pixel observations with a normalized 10-D kinematic + track-lookahead vector,
-    simplifies actions to 2-D [steer, throttle], and adds corner-speed reward shaping.
+    Replaces pixel observations with an 11-D kinematic + track-lookahead + tire_health vector,
+    simplifies actions to 2-D [steer, throttle], and adds corner-speed + skid reward shaping.
     """
 
     def __init__(self, env: gym.Env, fixed_seeds: list[int] | None = None, terminate_offtrack: bool = True):
         super().__init__(env)
         self.fixed_seeds = fixed_seeds
         self.terminate_offtrack = terminate_offtrack
+        self._seed_idx = 0
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
-        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(10,), dtype=np.float32)
+        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(11,), dtype=np.float32)
 
     def reset(self, **kwargs):
         if self.fixed_seeds:
-            kwargs["seed"] = int(np.random.choice(self.fixed_seeds))
+            kwargs["seed"] = self.fixed_seeds[self._seed_idx % len(self.fixed_seeds)]
+            self._seed_idx += 1
         _, info = self.env.reset(**kwargs)
         return self._get_state_obs(), info
 
@@ -235,7 +265,6 @@ class VectorCarRacingWrapper(gym.Wrapper):
         throttle = float(np.clip(action[1], -1.0, 1.0))
 
         gas = max(throttle, 0.0) * 0.8
-        # Cap brake at 0.5 to prevent wheel lockup / understeer
         brake = max(-throttle, 0.0) * 0.5
 
         _, reward, terminated, truncated, info = self.env.step(
@@ -244,9 +273,8 @@ class VectorCarRacingWrapper(gym.Wrapper):
         obs = self._get_state_obs()
 
         fwd_speed, lat_speed, _, _, lat_offset, heading_err = obs[:6]
-        upcoming_curve = float(np.max(np.abs(obs[6:])))
+        upcoming_curve = float(np.max(np.abs(obs[6:10])))
 
-        # Reduce target speed as upcoming curvature increases (scaled for angles / pi)
         safe_speed = max(0.25, 1.0 - 1.8 * upcoming_curve)
         overspeed_pen = 0.5 * max(0.0, fwd_speed - safe_speed)
 
@@ -258,12 +286,6 @@ class VectorCarRacingWrapper(gym.Wrapper):
         )
         reward = float(reward) + float(shaping)
 
-        # if abs(lat_offset) > 0.85:
-        #     reward -= 5.0
-        #     if self.terminate_offtrack:
-        #         truncated = True
-
-        # Penalize dipping onto the grass (road edge is ~0.67), but allow recovery up to 1.20
         if abs(lat_offset) > 0.70:
             reward -= 1.0 * (abs(lat_offset) - 0.70)
 
@@ -272,6 +294,10 @@ class VectorCarRacingWrapper(gym.Wrapper):
             if self.terminate_offtrack:
                 truncated = True
 
+        step_skids = int(getattr(self.env.unwrapped, "step_skids", 0))
+        self.env.unwrapped.step_skids = 0
+        reward -= 0.02 * step_skids
+
         return obs, reward, terminated, truncated, info
 
     def _get_state_obs(self) -> np.ndarray:
@@ -279,7 +305,6 @@ class VectorCarRacingWrapper(gym.Wrapper):
         track = self.env.unwrapped.track
         hull = car.hull
 
-        # Car kinematics in car-local frame
         px, py = hull.position.x, hull.position.y
         vx, vy = hull.linearVelocity.x, hull.linearVelocity.y
         angle = hull.angle
@@ -291,18 +316,15 @@ class VectorCarRacingWrapper(gym.Wrapper):
         ang_vel = hull.angularVelocity / 5.0
         steer_angle = car.wheels[0].joint.angle
 
-        # Nearest track tile
         track_xy = np.array([[t[2], t[3]] for t in track], dtype=np.float32)
         dists = (track_xy[:, 0] - px) ** 2 + (track_xy[:, 1] - py) ** 2
         idx = int(np.argmin(dists))
         _, beta, tx, ty = track[idx]
 
-        # Track alignment normalized to [-1, 1]
         heading_err = np.arctan2(np.sin(angle - beta), np.cos(angle - beta)) / np.pi
         dx, dy = px - tx, py - ty
         lat_offset = (dx * np.cos(beta) + dy * np.sin(beta)) / 10.0
 
-        # Extended lookahead curvature (+4, +8, +14, +22 tiles), normalized to [-1, 1]
         n_tiles = len(track)
         lookaheads = []
         for step in (4, 8, 14, 22):
@@ -311,203 +333,46 @@ class VectorCarRacingWrapper(gym.Wrapper):
                 np.arctan2(np.sin(future_beta - beta), np.cos(future_beta - beta)) / np.pi
             )
 
+        tire_health = float(getattr(self.env.unwrapped, "tire_health", 1.0))
         return np.array(
-            [fwd_speed, lat_speed, ang_vel, steer_angle, lat_offset, heading_err, *lookaheads],
+            [fwd_speed, lat_speed, ang_vel, steer_angle, lat_offset, heading_err, *lookaheads, tire_health],
             dtype=np.float32,
         )
 
 
-def make_env(
+def _create_env(
     seed: int,
     render_mode: str | None = None,
     fixed_seeds: list[int] | None = None,
     target_laps: int = 1,
     is_eval: bool = False,
 ):
-    def _init():
-        env = gym.make(
-            "CarRacing-v3",
-            continuous=True,
-            render_mode=render_mode,
-            lap_complete_percent=0.95,
-            domain_randomize=False,
-            disable_env_checker=True,
-            max_episode_steps=2000 * target_laps,
-        )
-        # Skip offscreen 96x96 Pygame drawing during headless vector training
-        if render_mode is None:
-            env.unwrapped._render = lambda mode: None
-        else:
-            env = StaticTopDownRenderWrapper(env, margin=25.0)
-
-        # Hook your custom stateful tire-wear wrapper directly above this line later
-        env = MultiLapWrapper(env, target_laps=target_laps)
-        env = TireWearWrapper(env, wear_per_wheel_skid=0.0001, min_grip=0.2)
-        
-        env = CarRacingPrepWrapper(
-            env,
-            skip=4,
-            zoom_frames=50,
-            max_neg_steps=None if is_eval else 25,
-        )
-        env = VectorCarRacingWrapper(
-            env,
-            fixed_seeds=fixed_seeds,
-            terminate_offtrack=not is_eval,
-        )
-        env.reset(seed=seed)
-        return env
-
-    return _init
-
-
-def build_vec_env(
-    num_envs: int = 8,
-    render_mode: str | None = None,
-    use_subproc: bool = True,
-    fixed_seeds: list[int] | None = None,
-    target_laps: int = 1,
-    is_eval: bool = False,
-):
-    env_fns = [
-        make_env(
-            seed=100 + i,
-            render_mode=render_mode,
-            fixed_seeds=fixed_seeds,
-            target_laps=target_laps,
-            is_eval=is_eval,
-        )
-        for i in range(num_envs)
-    ]
-    vec_env = SubprocVecEnv(env_fns) if (use_subproc and num_envs > 1) else DummyVecEnv(env_fns)
-    return VecMonitor(vec_env)
-
-
-def train(
-    total_timesteps: int = 150_000,
-    num_envs: int = 8,
-    watch_every: int = 0,
-    use_subproc: bool = True,
-    fixed_seeds: list[int] | None = None,
-    model_path: str = "ppo_racecaar_vec",
-) -> None:
-    torch.set_num_threads(1)
-
-    train_env = build_vec_env(
-        num_envs=num_envs,
-        render_mode=None,
-        use_subproc=use_subproc,
-        fixed_seeds=fixed_seeds,
-        target_laps=2,
-        is_eval=False,
+    env = gym.make(
+        "CarRacing-v3",
+        continuous=True,
+        render_mode=render_mode,
+        lap_complete_percent=0.95,
+        domain_randomize=False,
+        disable_env_checker=True,
+        max_episode_steps=2000 * target_laps,
     )
-    print(
-        f"Training started | Obs: {train_env.observation_space.shape} | "
-        f"Action: {train_env.action_space.shape} | Envs: {num_envs}"
-    )
-
-    callbacks = []
-    eval_env = None
-    if watch_every > 0:
-        eval_env = build_vec_env(
-            num_envs=1,
-            render_mode="human",
-            use_subproc=False,
-            fixed_seeds=fixed_seeds,
-            target_laps=1,
-            is_eval=True,
-        )
-        callbacks.append(
-            EvalCallback(
-                eval_env,
-                best_model_save_path="./best_model/",
-                eval_freq=max(watch_every // num_envs, 1),
-                n_eval_episodes=1,
-                deterministic=True,
-                render=True,
-            )
-        )
-
-    model = PPO(
-        policy="MlpPolicy",
-        env=train_env,
-        learning_rate=3e-4,
-        n_steps=256,
-        batch_size=64,
-        n_epochs=10,
-        gamma=0.99,
-        gae_lambda=0.95,
-        ent_coef=0.01,
-        device="cpu",
-        verbose=1,
-    )
-
-    try:
-        model.learn(total_timesteps=total_timesteps, callback=callbacks)
-        model.save(model_path)
-        print(f"Saved final model to {model_path}.zip")
-    finally:
-        train_env.close()
-        if eval_env is not None:
-            eval_env.close()
-
-
-def evaluate(
-    model_path: str = "ppo_racecaar_vec",
-    fixed_seeds: list[int] | None = None,
-    episodes: int = 1,
-    target_laps: int = 3,
-) -> None:
-    vec_env = build_vec_env(
-        num_envs=1,
-        render_mode="human",
-        use_subproc=False,
-        fixed_seeds=fixed_seeds,
-        target_laps=target_laps,
-        is_eval=True,
-    )
-    model = PPO.load(model_path, device="cpu")
-
-    try:
-        for ep in range(1, episodes + 1):
-            obs = vec_env.reset()
-            total_reward = 0.0
-            steps = 0
-            while True:
-                action, _ = model.predict(obs, deterministic=True)
-                obs, rewards, dones, _ = vec_env.step(action)
-                total_reward += float(rewards[0])
-                steps += 1
-                if dones[0]:
-                    print(f"Episode {ep} ({target_laps} laps) | Steps: {steps} | Total Reward: {total_reward:.2f}")
-                    break
-    finally:
-        vec_env.close()
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="RaceCAAR Fast State-Vector PPO Baseline")
-    parser.add_argument("--eval", action="store_true", help="Watch the trained car drive.")
-    parser.add_argument("--steps", type=int, default=150_000, help="Total training agent steps.")
-    parser.add_argument("--envs", type=int, default=8, help="Parallel worker processes.")
-    parser.add_argument("--watch-every", type=int, default=0, help="Render 1 episode every N steps (0 = headless).")
-    parser.add_argument("--laps", type=int, default=3, help="Number of laps per eval episode.")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[42], help="Fixed track seed(s) for fast convergence.")
-    parser.add_argument("--random-tracks", action="store_true", help="Train on random tracks every episode.")
-    parser.add_argument("--fast-start", action="store_true", help="Use DummyVecEnv (no multiprocessing spawn delay).")
-    parser.add_argument("--model", type=str, default="ppo_racecaar_vec", help="Model path without .zip.")
-    args = parser.parse_args()
-
-    track_seeds = None if args.random_tracks else args.seeds
-
-    if args.eval:
-        evaluate(model_path=args.model, fixed_seeds=track_seeds, target_laps=args.laps)
+    if render_mode is None:
+        env.unwrapped._render = lambda mode: None
     else:
-        train(
-            total_timesteps=args.steps,
-            num_envs=args.envs,
-            watch_every=args.watch_every,
-            use_subproc=not args.fast_start,
-            fixed_seeds=track_seeds,
-            model_path=args.model,
-        )
+        env = StaticTopDownRenderWrapper(env, margin=25.0)
+
+    env = MultiLapWrapper(env, target_laps=target_laps)
+    env = TireWearWrapper(env, wear_per_wheel_skid=0.0006, min_grip=0.2)
+    env = CarRacingPrepWrapper(
+        env,
+        skip=4,
+        zoom_frames=50,
+        max_neg_steps=None if is_eval else 25,
+    )
+    env = VectorCarRacingWrapper(
+        env,
+        fixed_seeds=fixed_seeds,
+        terminate_offtrack=not is_eval,
+    )
+    env.reset(seed=seed)
+    return env
